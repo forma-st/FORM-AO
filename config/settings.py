@@ -29,6 +29,11 @@ SECRET_KEY = os.environ.get('DJANGO_SECRET_KEY', 'dev-only-insecure-key-change-m
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = os.environ.get('DJANGO_DEBUG', '1') == '1'
 
+if not DEBUG and SECRET_KEY.startswith("dev-only"):
+    from django.core.exceptions import ImproperlyConfigured
+
+    raise ImproperlyConfigured("DJANGO_SECRET_KEY manquante dans .env : refus de démarrer en production.")
+
 ALLOWED_HOSTS = [h for h in os.environ.get('DJANGO_ALLOWED_HOSTS', 'localhost,127.0.0.1').split(',') if h]
 
 
@@ -84,6 +89,13 @@ DATABASES = {
     "default": {
         "ENGINE": "django.db.backends.sqlite3",
         "NAME": BASE_DIR / "db.sqlite3",
+        # Accès simultanés (pages, tâches IA en arrière-plan, veille planifiée) : journal WAL,
+        # attente au lieu d'une erreur « database is locked », écritures réservées d'emblée.
+        "OPTIONS": {
+            "timeout": 30,
+            "transaction_mode": "IMMEDIATE",
+            "init_command": "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;",
+        },
     }
 }
 
@@ -149,9 +161,32 @@ CLAUDE_EFFORT = os.environ.get('CLAUDE_EFFORT', 'medium')
 LOGGING = {
     'version': 1,
     'disable_existing_loggers': False,
-    'handlers': {'console': {'class': 'logging.StreamHandler'}},
-    'loggers': {'veille': {'handlers': ['console'], 'level': 'INFO'}},
+    'formatters': {'simple': {'format': '%(asctime)s %(levelname)s %(name)s : %(message)s'}},
+    'handlers': {'console': {'class': 'logging.StreamHandler', 'formatter': 'simple'}},
+    'loggers': {
+        'veille': {'handlers': ['console'], 'level': 'INFO'},
+        # erreurs 500 et requêtes suspectes : visibles dans ~/Library/Logs/FORMAO/web.log
+        'django.request': {'handlers': ['console'], 'level': 'ERROR', 'propagate': False},
+        'django.security': {'handlers': ['console'], 'level': 'WARNING', 'propagate': False},
+    },
 }
+
+# Téléversements : au-delà de 2,5 Mo, passage par un fichier temporaire ; formulaires bornés.
+FILE_UPLOAD_MAX_MEMORY_SIZE = 2_621_440
+DATA_UPLOAD_MAX_MEMORY_SIZE = 10 * 1024 * 1024
+DATA_UPLOAD_MAX_NUMBER_FILES = 200
+
+# Sessions et en-têtes de sécurité (valables en http://localhost comme via Tailscale)
+SESSION_COOKIE_HTTPONLY = True
+SESSION_COOKIE_SAMESITE = "Lax"
+CSRF_COOKIE_HTTPONLY = True
+X_FRAME_OPTIONS = "DENY"
+SECURE_CONTENT_TYPE_NOSNIFF = True
+SECURE_REFERRER_POLICY = "same-origin"
+
+# Connexion : blocage temporaire après plusieurs mots de passe erronés
+CONNEXION_ESSAIS_MAX = 5
+CONNEXION_BLOCAGE_SECONDES = 15 * 60
 BASE_URL = os.environ.get('BASE_URL', 'http://localhost:8000')
 
 # --- Production (derrière nginx en HTTPS) ---------------------------------

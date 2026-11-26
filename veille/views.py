@@ -6,10 +6,10 @@ from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from django.core.management import call_command
 from django.db.models import Count, Q
-from django.http import FileResponse, Http404, HttpResponse
+from django.http import FileResponse, Http404, HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
-from django.utils.http import url_has_allowed_host_and_scheme
+from django.utils.http import content_disposition_header, url_has_allowed_host_and_scheme
 from django.views.decorators.http import require_POST
 
 from .models import (
@@ -30,10 +30,12 @@ from .services import dce as dce_service
 from .services import memoire as memoire_service
 from .services import recuperation
 from .services.digest import echeances_proches, pieces_a_renouveler
-from .services.taches import lancer
+from .services.taches import lancer, liberer_taches_bloquees
 
 DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+FORMATS_EN_LIGNE = {".pdf", ".png", ".jpg", ".jpeg", ".gif", ".webp"}
 
 COLONNES_PIPELINE = ["A_QUALIFIER", "GO", "REDACTION", "DEPOSE", "GAGNE", "PERDU"]
 
@@ -173,7 +175,7 @@ def decider(request, pk):
         raise Http404
     precedent = a.statut
     a.statut = decision
-    motif = request.POST.get("motif", "").strip()
+    motif = request.POST.get("motif", "").strip()[:2000]
     if motif:
         a.decision_motif = motif
     a.save(update_fields=["statut", "decision_motif", "modifie_le"])
@@ -295,7 +297,7 @@ def ajouter(request):
     if request.method == "POST" and form.is_valid():
         avis = form.save(commit=False)
         avis.source = "PRIVE"
-        avis.source_id = f"PRIVE-{timezone.now():%Y%m%d%H%M%S}"
+        avis.source_id = f"PRIVE-{timezone.now():%Y%m%d%H%M%S%f}"
         avis.acheteur_type = "privé"
         avis.type_marche = "SERVICES"
         avis.date_publication = timezone.localdate()
@@ -321,7 +323,7 @@ def ajouter(request):
 
 def _telecharger(contenu: bytes, nom: str, type_mime: str) -> HttpResponse:
     r = HttpResponse(contenu, content_type=type_mime)
-    r["Content-Disposition"] = f'attachment; filename="{nom}"'
+    r["Content-Disposition"] = content_disposition_header(True, nom)
     return r
 
 
@@ -403,7 +405,14 @@ def _lancer_recuperation(
     """Lance la récupération du DCE en arrière-plan (au Go, ou depuis la page Réponse)."""
     if a.dce_en_cours or (auto and (a.documents.exists() or a.dce_statut)):
         return False
-    AvisMarche.objects.filter(pk=a.pk).update(dce_statut="EN_COURS", dce_message="", dce_recupere_le=timezone.now())
+    # Réservation atomique : deux clics rapprochés ne lancent pas deux téléchargements.
+    maintenant = timezone.now()
+    libre = Q(dce_recupere_le__isnull=True) | Q(dce_recupere_le__lt=maintenant - AvisMarche.DUREE_MAX_RECUPERATION)
+    pris = AvisMarche.objects.filter(pk=a.pk).filter(~Q(dce_statut="EN_COURS") | libre).update(
+        dce_statut="EN_COURS", dce_message="", dce_recupere_le=maintenant
+    )
+    if not pris:
+        return False
     if analyser:
         lancer(recuperation.recuperer_puis_analyser, a, url, forcer_budget=forcer)
     else:
@@ -413,6 +422,7 @@ def _lancer_recuperation(
 
 @login_required
 def reponse(request, pk):
+    liberer_taches_bloquees()
     a = get_object_or_404(AvisMarche, pk=pk)
     if request.method == "POST":
         action = request.POST.get("action")
@@ -454,11 +464,17 @@ def reponse(request, pk):
                     f"{scoring.MESSAGE_BUDGET} Cochez « Lancer quand même » pour dépasser le budget cette fois-ci.",
                 )
             elif action == "analyser":
-                AnalyseDCE.objects.update_or_create(avis=a, defaults={"statut": "EN_COURS", "erreur": ""})
-                lancer(dce_service.analyser, a, forcer_budget=forcer)
-                messages.success(request, "Analyse lancée : comptez 1 à 3 minutes.")
+                analyse_actuelle = getattr(a, "analyse", None)
+                if analyse_actuelle and analyse_actuelle.statut == "EN_COURS":
+                    messages.info(request, "Une analyse est déjà en cours pour ce dossier.")
+                else:
+                    AnalyseDCE.objects.update_or_create(avis=a, defaults={"statut": "EN_COURS", "erreur": ""})
+                    lancer(dce_service.analyser, a, forcer_budget=forcer)
+                    messages.success(request, "Analyse lancée : comptez 1 à 3 minutes.")
+            elif a.memoires.filter(statut="EN_COURS").exists():
+                messages.info(request, "Une rédaction est déjà en cours pour ce dossier.")
             else:
-                consignes = request.POST.get("consignes", "")
+                consignes = request.POST.get("consignes", "")[:5000]
                 m = Memoire.objects.create(avis=a, consignes=consignes, statut="EN_COURS")
                 lancer(memoire_service.rediger, a, consignes, None, m, forcer_budget=forcer)
                 messages.success(request, "Rédaction lancée : comptez 3 à 8 minutes.")
@@ -498,6 +514,29 @@ def reponse(request, pk):
             "cout_avis": couts.en_euros(sum(c.cout_usd for c in a.consommations.all())),
         },
     )
+
+
+@login_required
+def etat_traitements(request):
+    """Petit état JSON interrogé par les pages qui attendent la fin d'un traitement : la page n'est
+    rechargée qu'au moment où quelque chose a changé, au lieu de toutes les 15 secondes."""
+    parties, en_cours = [], False
+    if request.GET.get("collecte"):
+        c = _collecte_en_cours()
+        en_cours |= c
+        parties.append(f"collecte:{int(c)}")
+    pk = request.GET.get("avis", "")
+    if pk.isdigit():
+        liberer_taches_bloquees()
+        a = AvisMarche.objects.filter(pk=int(pk)).only("pk", "dce_statut", "dce_recupere_le").first()
+        if a:
+            analyse = AnalyseDCE.objects.filter(avis=a).values_list("statut", flat=True).first() or "-"
+            memoires = list(Memoire.objects.filter(avis=a).values_list("pk", "statut"))
+            en_cours |= a.dce_en_cours or analyse == "EN_COURS" or any(st == "EN_COURS" for _, st in memoires)
+            parties.append(f"dce:{a.dce_statut}:{a.documents.count()}|analyse:{analyse}|memoires:{memoires}")
+    r = JsonResponse({"cle": "|".join(parties), "en_cours": en_cours})
+    r["Cache-Control"] = "no-store"
+    return r
 
 
 @login_required
@@ -541,7 +580,16 @@ def fichier_protege(request, chemin):
     cible = (racine / chemin).resolve()
     if racine not in cible.parents or not cible.is_file():
         raise Http404
-    return FileResponse(cible.open("rb"), as_attachment=False, filename=cible.name)
+    # Seuls PDF et images s'ouvrent dans le navigateur ; tout le reste (HTML, SVG…) est
+    # téléchargé, et la page servie ne peut exécuter aucun script (CSP « sandbox »).
+    en_ligne = cible.suffix.lower() in FORMATS_EN_LIGNE
+    r = FileResponse(cible.open("rb"), as_attachment=not en_ligne, filename=cible.name)
+    if not en_ligne:
+        r["Content-Type"] = "application/octet-stream"
+    r["Content-Security-Policy"] = "sandbox; default-src 'none'; img-src 'self'; style-src 'unsafe-inline'"
+    r["X-Content-Type-Options"] = "nosniff"
+    r["Cache-Control"] = "private, no-store"
+    return r
 
 
 # ---------------------------------------------------------------------------

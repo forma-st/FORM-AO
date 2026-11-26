@@ -1207,3 +1207,150 @@ class RecuperationVuesTests(TestCase):
         page = self.client.get(f"/avis/{self.a.pk}/reponse/")
         self.assertContains(page, "Ouvrir la plateforme")
         self.assertContains(page, "Récupérer le DCE")
+
+
+# ---------------------------------------------------------------------------
+# Robustesse et sécurité
+# ---------------------------------------------------------------------------
+
+
+class SecuriteTests(TestCase):
+    def setUp(self):
+        from django.core.cache import cache
+
+        cache.clear()
+        self.user = User.objects.create_user("equipe", password="Mot-de-passe-solide-42")
+
+    def test_adresses_internes_refusees(self):
+        import socket
+
+        from .services import recuperation as r
+
+        for ip in ["127.0.0.1", "192.168.1.10", "10.0.0.2", "100.101.102.103", "169.254.169.254", "::1"]:
+            fam = socket.AF_INET6 if ":" in ip else socket.AF_INET
+            with mock.patch("socket.getaddrinfo", return_value=[(fam, 1, 6, "", (ip, 443))]):
+                with self.assertRaises(r.RecuperationImpossible, msg=ip):
+                    r._verifier_hote("https://piege.example/dce.zip")
+        with mock.patch("socket.getaddrinfo", return_value=[(socket.AF_INET, 1, 6, "", ("51.15.1.1", 443))]):
+            r._verifier_hote("https://www.marches-publics.gouv.fr/x")  # public : accepté
+        with self.assertRaises(r.RecuperationImpossible):
+            r._verifier_hote("file:///etc/passwd")
+
+    def test_redirection_vers_reseau_interne_bloquee(self):
+        import httpx
+
+        from .services import recuperation as r
+
+        def transport(req):
+            if req.url.host == "public.example":
+                return httpx.Response(302, headers={"location": "http://interne.example/secret"})
+            return httpx.Response(200, content=b"secret")
+
+        def resoudre(h, *a, **k):
+            ip = "51.15.1.1" if h == "public.example" else "127.0.0.1"
+            return [(2, 1, 6, "", (ip, 80))]
+
+        with mock.patch("socket.getaddrinfo", side_effect=resoudre):
+            c = r._client()
+            c._transport = httpx.MockTransport(transport)
+            with self.assertRaises(r.RecuperationImpossible):
+                c.get("http://public.example/dce")
+
+    def test_bombe_zip_bornee(self):
+        import io
+        import zipfile
+
+        from .services import dce
+
+        a = avis()
+        a.save()
+        tampon = io.BytesIO()
+        with zipfile.ZipFile(tampon, "w", zipfile.ZIP_DEFLATED) as z:
+            for i in range(5):
+                z.writestr(f"f{i}.txt", b"a" * 1000)
+        with mock.patch.object(dce, "TAILLE_MAX_ZIP_DECOMPRESSE", 2500):
+            ajoutes = dce._depuis_zip(a, tampon.getvalue())
+        self.assertEqual(len(ajoutes), 2)
+
+    def test_fichier_html_telecharge_jamais_affiche(self):
+        import tempfile
+        from pathlib import Path
+
+        self.client.force_login(self.user)
+        with tempfile.TemporaryDirectory() as d, self.settings(MEDIA_ROOT=d):
+            Path(d, "pieces").mkdir()
+            Path(d, "pieces/piege.html").write_text("<script>alert(1)</script>")
+            Path(d, "pieces/kbis.pdf").write_bytes(b"%PDF-1.4")
+            r = self.client.get("/media/pieces/piege.html")
+            self.assertIn("attachment", r["Content-Disposition"])
+            self.assertEqual(r["Content-Type"], "application/octet-stream")
+            self.assertIn("sandbox", r["Content-Security-Policy"])
+            r = self.client.get("/media/pieces/kbis.pdf")
+            self.assertIn("inline", r["Content-Disposition"])
+            self.assertEqual(self.client.get("/media/../.env").status_code, 404)
+
+    def test_connexion_bloquee_apres_essais(self):
+        for _ in range(5):
+            self.client.post("/connexion/", {"username": "equipe", "password": "faux"})
+        r = self.client.post("/connexion/", {"username": "equipe", "password": "Mot-de-passe-solide-42"})
+        self.assertContains(r, "Trop d")
+        self.assertNotIn("_auth_user_id", self.client.session)
+
+    def test_connexion_reussie_remet_le_compteur(self):
+        self.client.post("/connexion/", {"username": "equipe", "password": "faux"})
+        r = self.client.post("/connexion/", {"username": "equipe", "password": "Mot-de-passe-solide-42"})
+        self.assertEqual(r.status_code, 302)
+
+    def test_recuperation_non_lancee_deux_fois(self):
+        from . import views
+
+        a = avis()
+        a.save()
+        with mock.patch.object(views, "lancer") as lancer:
+            self.assertTrue(views._lancer_recuperation(a))
+            a.refresh_from_db()
+            self.assertFalse(views._lancer_recuperation(a))
+            self.assertFalse(views._lancer_recuperation(AvisMarche.objects.get(pk=a.pk)))
+        self.assertEqual(lancer.call_count, 1)
+
+    def test_taches_interrompues_liberees(self):
+        from .models import AnalyseDCE, Memoire
+        from .services.taches import liberer_taches_bloquees
+
+        a = avis()
+        a.save()
+        vieux = timezone.now() - timedelta(hours=2)
+        AnalyseDCE.objects.create(avis=a, statut="EN_COURS")
+        AnalyseDCE.objects.filter(avis=a).update(cree_le=vieux)
+        m = Memoire.objects.create(avis=a, statut="EN_COURS")
+        Memoire.objects.filter(pk=m.pk).update(cree_le=vieux)
+        AvisMarche.objects.filter(pk=a.pk).update(dce_statut="EN_COURS", dce_recupere_le=vieux)
+        self.assertEqual(liberer_taches_bloquees(), 3)
+        a.refresh_from_db()
+        self.assertEqual(a.dce_statut, "ERREUR")
+        self.assertEqual(AnalyseDCE.objects.get(avis=a).statut, "ERREUR")
+
+    def test_etat_traitements(self):
+        self.client.force_login(self.user)
+        a = avis()
+        a.save()
+        AvisMarche.objects.filter(pk=a.pk).update(dce_statut="EN_COURS", dce_recupere_le=timezone.now())
+        e = self.client.get(f"/etat/?avis={a.pk}").json()
+        self.assertTrue(e["en_cours"])
+        AvisMarche.objects.filter(pk=a.pk).update(dce_statut="OK")
+        e2 = self.client.get(f"/etat/?avis={a.pk}").json()
+        self.assertFalse(e2["en_cours"])
+        self.assertNotEqual(e["cle"], e2["cle"])
+        self.client.logout()
+        self.assertEqual(self.client.get(f"/etat/?avis={a.pk}").status_code, 302)
+
+    def test_sauvegarde(self):
+        import tempfile
+        from pathlib import Path
+
+        from django.core.management import call_command
+
+        with tempfile.TemporaryDirectory() as d:
+            call_command("sauvegarder", d, stdout=open(os.devnull, "w"))
+            noms = [p.name for p in Path(d).iterdir()]
+        self.assertTrue(any(n.startswith("formao-") for n in noms))

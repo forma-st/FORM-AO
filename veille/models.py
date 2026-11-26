@@ -376,6 +376,7 @@ class AvisMarche(models.Model):
     )
 
     # Récupération automatique du dossier de consultation
+    DUREE_MAX_RECUPERATION = timedelta(minutes=15)
     STATUTS_DCE = [("EN_COURS", "En cours"), ("OK", "Récupéré"), ("MANUEL", "Retrait manuel"), ("ERREUR", "Erreur")]
     url_dce = models.URLField(
         "Lien du dossier de consultation", max_length=500, blank=True,
@@ -410,7 +411,7 @@ class AvisMarche(models.Model):
     def dce_en_cours(self) -> bool:
         """Récupération en cours (au-delà de 15 minutes, on la considère interrompue)."""
         return self.dce_statut == "EN_COURS" and bool(
-            self.dce_recupere_le and timezone.now() - self.dce_recupere_le < timedelta(minutes=15)
+            self.dce_recupere_le and timezone.now() - self.dce_recupere_le < self.DUREE_MAX_RECUPERATION
         )
 
     @property

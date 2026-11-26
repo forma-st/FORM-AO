@@ -110,9 +110,15 @@ def ajouter_fichiers(avis: AvisMarche, fichiers) -> list[DocumentDCE]:
     """Ajoute des fichiers téléversés (PDF, Word, Excel ou archive ZIP du DCE)."""
     ajoutes = []
     for f in fichiers:
+        if f.size > TAILLE_MAX_ZIP_DECOMPRESSE:
+            log.warning("Fichier trop volumineux ignoré : %s", f.name)
+            continue
         contenu = f.read()
         if f.name.lower().endswith(".zip"):
-            ajoutes += _depuis_zip(avis, contenu)
+            try:
+                ajoutes += _depuis_zip(avis, contenu)
+            except zipfile.BadZipFile:
+                log.warning("Archive illisible : %s", f.name)
         else:
             d = _enregistrer(avis, f.name, contenu)
             if d:
@@ -134,10 +140,19 @@ def ajouter_contenu(avis: AvisMarche, nom: str, contenu: bytes, ignorer: set[str
     return [d] if d else []
 
 
-def _depuis_zip(avis: AvisMarche, contenu: bytes, profondeur: int = 0, ignorer: set[str] | None = None) -> list[DocumentDCE]:
+FICHIERS_MAX_ZIP = 2000
+
+
+def _depuis_zip(
+    avis: AvisMarche, contenu: bytes, profondeur: int = 0, ignorer: set[str] | None = None, budget: list[int] | None = None
+) -> list[DocumentDCE]:
+    """Décompresse une archive (et celles qu'elle contient, sur 2 niveaux).
+
+    ``budget`` : octets décompressés et nombre de fichiers encore autorisés, partagés entre
+    l'archive et ses archives internes (protection contre les « bombes ZIP »)."""
+    budget = budget if budget is not None else [TAILLE_MAX_ZIP_DECOMPRESSE, FICHIERS_MAX_ZIP]
     ajoutes = []
     with zipfile.ZipFile(io.BytesIO(contenu)) as z:
-        total = 0
         for info in z.infolist():
             if info.is_dir():
                 continue
@@ -150,20 +165,44 @@ def _depuis_zip(avis: AvisMarche, contenu: bytes, profondeur: int = 0, ignorer: 
             chemin = PurePosixPath(nom_zip.replace("\\", "/"))
             if ".." in chemin.parts or chemin.name.startswith(".") or "__MACOSX" in chemin.parts:
                 continue
-            total += info.file_size
-            if total > TAILLE_MAX_ZIP_DECOMPRESSE:
+            est_zip = chemin.suffix.lower() == ".zip"
+            if not est_zip and (chemin.suffix.lower().lstrip(".") not in EXTENSIONS or info.file_size > TAILLE_MAX_FICHIER):
+                continue  # format non lu ou fichier trop gros : inutile de le décompresser
+            if ignorer and not est_zip and chemin.name in ignorer:
+                continue
+            budget[0] -= info.file_size
+            budget[1] -= 1
+            if budget[0] < 0 or budget[1] < 0:
                 log.warning("Archive trop volumineuse, extraction arrêtée.")
                 break
-            data = z.read(info)
-            if chemin.suffix.lower() == ".zip" and profondeur < 2:
-                ajoutes += _depuis_zip(avis, data, profondeur + 1, ignorer)
+            try:
+                data = _lire_borne(z, info, budget[0] + info.file_size)
+            except (zipfile.BadZipFile, ValueError, RuntimeError, NotImplementedError) as e:
+                log.warning("Fichier illisible dans l'archive (%s) : %s", chemin.name, e)
                 continue
-            if ignorer and chemin.name in ignorer:
+            if est_zip:
+                if profondeur < 2:
+                    try:
+                        ajoutes += _depuis_zip(avis, data, profondeur + 1, ignorer, budget)
+                    except zipfile.BadZipFile:
+                        log.warning("Archive interne illisible : %s", chemin.name)
                 continue
             d = _enregistrer(avis, chemin.name, data)
             if d:
                 ajoutes.append(d)
     return ajoutes
+
+
+def _lire_borne(z: zipfile.ZipFile, info: zipfile.ZipInfo, limite: int) -> bytes:
+    """Lit un fichier de l'archive sans dépasser ``limite`` octets, quelle que soit la taille annoncée."""
+    morceaux, total = [], 0
+    with z.open(info) as f:
+        while morceau := f.read(1024 * 1024):
+            total += len(morceau)
+            if total > min(limite, info.file_size):
+                raise ValueError("taille réelle supérieure à la taille annoncée")
+            morceaux.append(morceau)
+    return b"".join(morceaux)
 
 
 # ---------------------------------------------------------------------------

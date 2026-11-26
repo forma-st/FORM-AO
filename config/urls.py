@@ -3,6 +3,7 @@ from django.contrib.auth import views as auth_views
 from django.urls import path
 
 from veille import views
+from veille.connexion import Connexion
 
 urlpatterns = [
     path("", views.accueil, name="accueil"),
@@ -16,6 +17,7 @@ urlpatterns = [
     path("avis/<int:pk>/statut/", views.changer_statut, name="changer_statut"),
     path("avis/ajouter/", views.ajouter, name="ajouter"),
     path("pipeline/", views.pipeline, name="pipeline"),
+    path("etat/", views.etat_traitements, name="etat_traitements"),
     path("coffre-fort/", views.coffre_fort, name="coffre_fort"),
     path("coffre-fort/<int:pk>/supprimer/", views.supprimer_piece, name="supprimer_piece"),
     path("profil/", views.profil, name="profil"),
@@ -30,7 +32,7 @@ urlpatterns = [
     path("dce/<int:pk>/supprimer/", views.supprimer_document, name="supprimer_document"),
     path("memoire/<int:pk>/", views.memoire_voir, name="memoire_voir"),
     path("memoire/<int:pk>/word/", views.memoire_docx, name="memoire_docx"),
-    path("connexion/", auth_views.LoginView.as_view(template_name="veille/connexion.html"), name="connexion"),
+    path("connexion/", Connexion.as_view(), name="connexion"),
     path("deconnexion/", auth_views.LogoutView.as_view(next_page="connexion"), name="deconnexion"),
     path("admin/", admin.site.urls),
     path("media/<path:chemin>", views.fichier_protege, name="fichier_protege"),

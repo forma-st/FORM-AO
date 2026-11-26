@@ -139,13 +139,17 @@ def _liens_ted(avis: AvisMarche) -> list[str]:
     return liens + [_normaliser(u) for u in re.findall(r"<cbc:BuyerProfileURI>([^<]+)</cbc:BuyerProfileURI>", r.text)]
 
 
+def _echapper(v: str) -> str:
+    return re.sub(r"[^\w-]", "", v or "")
+
+
 def _liens_boamp(avis: AvisMarche) -> list[str]:
     """Avis BOAMP dont le contenu brut n'a pas été gardé : on le relit dans l'open data."""
     from .boamp import URL
     from .http import get_json
 
     try:
-        data = get_json(URL, params={"where": f'idweb = "{avis.source_id}"', "select": "donnees", "limit": 1})
+        data = get_json(URL, params={"where": f'idweb = "{_echapper(avis.source_id)}"', "select": "donnees", "limit": 1})
     except Exception as e:  # noqa: BLE001 - la recherche continue avec les autres sources
         log.warning("BOAMP %s illisible : %s", avis.source_id, e)
         return []
@@ -186,24 +190,41 @@ def liens_candidats(avis: AvisMarche, distant: bool = True) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
+REDIRECTIONS_MAX = 10
+
+
+def _controle_requete(requete: httpx.Request) -> None:
+    """Appelé avant CHAQUE requête, redirections comprises."""
+    _verifier_hote(str(requete.url))
+
+
 def _client() -> httpx.Client:
     return httpx.Client(
         follow_redirects=True,
+        max_redirects=REDIRECTIONS_MAX,
         timeout=httpx.Timeout(120.0, connect=20.0),
         headers={"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X) FORM-AO/1.0", "Accept-Language": "fr-FR,fr"},
+        event_hooks={"request": [_controle_requete]},
     )
 
 
 def _verifier_hote(u: str) -> None:
-    """Refuse les adresses du réseau local : un lien piégé ne doit pas viser le Mac lui-même."""
-    h = urlparse(u).hostname or ""
+    """N'autorise que des sites publics en http(s) : un lien piégé (ou une redirection) ne doit viser
+    ni le Mac lui-même, ni le réseau local, ni le réseau privé Tailscale (100.64.0.0/10)."""
+    p = urlparse(u)
+    h = p.hostname or ""
+    if p.scheme not in ("http", "https") or not h:
+        raise RecuperationImpossible("Adresse non autorisée.", u)
     try:
-        for info in socket.getaddrinfo(h, None):
-            ip = ipaddress.ip_address(info[4][0])
-            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
-                raise RecuperationImpossible(f"Adresse non autorisée : {h}.")
-    except socket.gaierror:
+        infos = socket.getaddrinfo(h, p.port or (443 if p.scheme == "https" else 80), proto=socket.IPPROTO_TCP)
+    except (socket.gaierror, UnicodeError):
         raise RecuperationImpossible(f"Site introuvable : {h}.", u) from None
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0].split("%", 1)[0])
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        if not ip.is_global or ip.is_multicast:
+            raise RecuperationImpossible(f"Adresse non autorisée : {h}.")
 
 
 def _nom_fichier(r: httpx.Response, defaut: str) -> str:

@@ -1,7 +1,7 @@
 {% extends "veille/base.html" %}
 {% load veille_tags %}
 {% block titre %}Appels d'offres{% endblock %}
-{% block entete %}{% if collecte_en_cours %}<meta http-equiv="refresh" content="30">{% endif %}{% endblock %}
+{% block entete %}{% if collecte_en_cours %}<meta name="formao-suivi" content="{% url 'etat_traitements' %}?collecte=1"><noscript><meta http-equiv="refresh" content="30"></noscript>{% endif %}{% endblock %}
 {% block contenu %}
 <div class="entete-page">
   <div>

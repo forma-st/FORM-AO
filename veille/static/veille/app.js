@@ -110,5 +110,42 @@
     });
   }
 
-  document.addEventListener("DOMContentLoaded", () => { messages(); nogo(); raccourcis(); personnaliser(); theme(); });
+  /* Traitement en cours (DCE, analyse, mémoire, collecte) : on interroge un petit état JSON
+     et on ne recharge la page qu'à la fin. Pas de rechargement pendant une saisie : un bandeau
+     propose alors d'actualiser. Vérification suspendue quand l'onglet est caché. */
+  function suivi() {
+    const meta = $('meta[name="formao-suivi"]');
+    if (!meta) return;
+    const url = meta.content;
+    const debut = Date.now();
+    let cle = null, modifie = false, bandeau = null;
+    document.addEventListener("input", () => { modifie = true; });
+    const terminer = () => {
+      if (!modifie && !enSaisie(document.activeElement)) { location.reload(); return; }
+      if (bandeau) return;
+      bandeau = document.createElement("div");
+      bandeau.className = "bandeau-suivi";
+      bandeau.setAttribute("role", "status");
+      bandeau.innerHTML = 'Traitement terminé. <button type="button">Actualiser la page</button>';
+      $("button", bandeau).addEventListener("click", () => location.reload());
+      document.body.appendChild(bandeau);
+    };
+    const verifier = () => {
+      if (document.hidden) return planifier();
+      fetch(url, { credentials: "same-origin", headers: { Accept: "application/json" } })
+        .then((r) => (r.ok ? r.json() : Promise.reject(r.status)))
+        .then((e) => {
+          if (cle === null) cle = e.cle;
+          if (!e.en_cours || e.cle !== cle) return terminer();
+          planifier();
+        })
+        .catch(() => planifier(30000));
+    };
+    // toutes les 5 s pendant 2 minutes, puis toutes les 15 s
+    const planifier = (ms) => setTimeout(verifier, ms || (Date.now() - debut < 120000 ? 5000 : 15000));
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) verifier(); });
+    planifier();
+  }
+
+  document.addEventListener("DOMContentLoaded", () => { messages(); nogo(); raccourcis(); personnaliser(); theme(); suivi(); });
 })();

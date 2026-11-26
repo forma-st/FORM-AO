@@ -6,8 +6,9 @@
   <key>WorkingDirectory</key><string>__DOSSIER__</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/bin/bash</string>
-    <string>__DOSSIER__/deploy/mac/sauvegarder.sh</string>
+    <string>__DOSSIER__/.venv/bin/python</string>
+    <string>manage.py</string>
+    <string>sauvegarder</string>
     <string>__SAUVEGARDES__</string>
   </array>
   <key>StartCalendarInterval</key>
