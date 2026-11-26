@@ -1350,7 +1350,13 @@ class SecuriteTests(TestCase):
 
         from django.core.management import call_command
 
-        with tempfile.TemporaryDirectory() as d:
-            call_command("sauvegarder", d, stdout=open(os.devnull, "w"))
-            noms = [p.name for p in Path(d).iterdir()]
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as dest:
+            base = Path(d, "essai.sqlite3")
+            with sqlite3.connect(base) as c:
+                c.execute("create table t (x)")
+            with self.settings(MEDIA_ROOT=d):
+                call_command("sauvegarder", dest, base=str(base), stdout=open(os.devnull, "w"))
+            noms = [p.name for p in Path(dest).iterdir()]
         self.assertTrue(any(n.startswith("formao-") for n in noms))
